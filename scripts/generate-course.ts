@@ -38,6 +38,7 @@ import { buildSlidesPrompt, buildSlidesUserPrompt } from '../src/prompts/slides'
 import { buildInfographicMetaPrompt, buildInfographicMetaUserPrompt } from '../src/prompts/infographic';
 import { buildWeeklyChallengePrompt, buildWeeklyChallengeUserPrompt } from '../src/prompts/weeklyChallenge';
 import { RESEARCH_SYSTEM_PROMPT, buildResearchUserPrompt, parseResearchResponse } from '../src/prompts/research';
+import { loadReferences, type ReferenceDoc } from './lib/references-loader';
 import { balancePracticeQuiz, balanceInClassQuiz } from '../src/services/quiz/answerBalancer';
 import { buildQuizHtml } from '../src/templates/quizTemplate';
 import { buildWeeklyChallengeHtml } from '../src/templates/weeklyChallengeTemplate';
@@ -53,6 +54,7 @@ import type {
   Syllabus,
   ChapterSyllabus,
   ResearchDossier,
+  ResearchSource,
   InClassQuizQuestion,
   SlideData,
   EducationLevel,
@@ -66,6 +68,7 @@ const execFileAsync = promisify(execFile);
 
 const { values } = parseArgs({
   options: {
+    help: { type: 'boolean', short: 'h', default: false },
     topic: { type: 'string' },
     chapters: { type: 'string', default: '12' },
     level: { type: 'string', default: 'advanced-undergrad' },
@@ -83,15 +86,58 @@ const { values } = parseArgs({
     'stop-after': { type: 'string' }, // 'syllabus' | 'research' — stop early for review
     'no-publish': { type: 'boolean', default: false },
     syllabus: { type: 'string' }, // path to existing syllabus.json to skip regeneration
+    references: { type: 'string' }, // path to a folder of local reference docs (RAG instead of web search)
   },
   strict: true,
 });
+
+function printHelp() {
+  console.log(`ClassBuild course generator
+
+Usage:
+  ANTHROPIC_API_KEY=sk-... npx tsx scripts/generate-course.ts --topic "Your Topic" [options]
+
+Required:
+  --topic <string>            Course topic / title seed
+
+Options:
+  --help, -h                  Show this help and exit
+  --chapters <n>              Number of chapters (default: 12)
+  --level <level>             Education level (default: advanced-undergrad)
+  --output <path>             Output directory (default: ./output)
+  --theme <id>                Theme id (default: midnight)
+  --length <length>           Chapter length: concise | standard | comprehensive
+  --widgets <n>               Widgets per chapter (default: 3)
+  --cohort <n>                Expected cohort size (default: 60)
+  --specific-topics <text>    Topics that must be covered
+  --avoid-topics <text>       Topics to avoid
+  --textbook <text>           Textbook reference to align with
+  --notes <text>              Learner / locale notes (e.g. Australian perspective)
+  --voice-id <id>             Gemini TTS voice id
+  --environment <id>          Teaching environment (default: lecture-theatre)
+  --stop-after <stage>        Stop after 'syllabus' or 'research' for review
+  --no-publish                Skip the publish package step
+  --syllabus <path>           Reuse an existing syllabus.json instead of regenerating
+  --references <path>         Folder of .txt/.md/.pdf/.docx files used as the
+                              RAG source for research (replaces web search).
+
+Environment:
+  ANTHROPIC_API_KEY           Required
+  GEMINI_API_KEY              Optional — enables infographics and TTS
+`);
+}
+
+if (values.help) {
+  printHelp();
+  process.exit(0);
+}
 
 if (!values.topic) {
   console.error('Error: --topic is required');
   console.error(
     'Usage: ANTHROPIC_API_KEY=sk-... npx tsx scripts/generate-course.ts --topic "Your Topic" --chapters 12 --output ./output/dir'
   );
+  console.error('Run with --help for the full option list.');
   process.exit(1);
 }
 
@@ -676,6 +722,151 @@ async function generateChapterMaterials(
   ]);
 }
 
+// ─── Research from local references (RAG) ────────────────────────
+
+const REFERENCES_SYSTEM_PROMPT = `You are a research assistant building a research dossier for a university course chapter. You will be given the full text of one or more reference documents that the instructor has provided. Your job is to extract the material relevant to the chapter and assemble it into a structured dossier.
+
+PROCESS:
+1. Read the provided reference documents.
+2. Identify the passages most relevant to the chapter title, narrative, and key concepts.
+3. Treat each provided document as one source. Use the document's filename as the source identifier.
+4. Do NOT invent additional sources beyond what is provided.
+
+Output ONLY this JSON object, with no surrounding prose:
+{
+  "sources": [
+    {
+      "title": "Document filename or descriptive title drawn from the document",
+      "authors": "Authors named in the document, or 'Unknown' if not stated",
+      "year": "Year if stated in the document, otherwise ''",
+      "url": "",
+      "doi": "",
+      "summary": "Brief summary of the passages from this document that are relevant to the chapter",
+      "relevance": "How this document supports the chapter content",
+      "isVerified": true
+    }
+  ],
+  "synthesisNotes": "How the provided documents collectively inform the chapter content and key pedagogical takeaways"
+}`;
+
+function buildReferencesUserPrompt(
+  chapterTitle: string,
+  chapterNarrative: string,
+  keyConcepts: string[],
+  docs: ReferenceDoc[],
+  perDocCharLimit: number,
+): string {
+  const docBlocks = docs
+    .map((d, i) => {
+      const snippet = d.text.length > perDocCharLimit
+        ? `${d.text.slice(0, perDocCharLimit)}\n…[truncated, ${d.text.length - perDocCharLimit} more chars]`
+        : d.text;
+      return `--- DOCUMENT ${i + 1}: ${d.filename} ---\n${snippet}`;
+    })
+    .join('\n\n');
+
+  return `Build a research dossier for the following chapter, using ONLY the provided reference documents.
+
+**Chapter**: "${chapterTitle}"
+**Description**: ${chapterNarrative}
+**Key concepts**: ${keyConcepts.join(', ')}
+
+**Reference documents** (${docs.length}):
+
+${docBlocks}
+
+Return the dossier JSON described in the system prompt. One entry in "sources" per document. Every source must have isVerified: true.`;
+}
+
+async function researchChapterFromReferences(
+  ch: ChapterSyllabus,
+  syllabus: Syllabus,
+  docs: ReferenceDoc[],
+): Promise<ResearchDossier> {
+  log(`  Research Ch ${pad(ch.number)} (local refs): "${ch.title}"`);
+
+  // Budget ~120k chars total across docs to stay well within Haiku's context.
+  const totalBudget = 120_000;
+  const perDocCharLimit = Math.max(2000, Math.floor(totalBudget / Math.max(1, docs.length)));
+
+  try {
+    const responseText = await streamWithRetry(
+      {
+        apiKey: ANTHROPIC_API_KEY!,
+        model: MODELS.haiku,
+        system: REFERENCES_SYSTEM_PROMPT,
+        messages: [{
+          role: 'user',
+          content: buildReferencesUserPrompt(
+            ch.title, ch.narrative, ch.keyConcepts, docs, perDocCharLimit,
+          ),
+        }],
+        maxTokens: 8000,
+      },
+      {
+        onText: () => process.stdout.write('+'),
+      },
+    );
+    console.log('');
+
+    let dossier = parseResearchResponse(responseText, ch.number);
+    if (!dossier) {
+      log(`    Warning: Could not parse references response for Ch ${ch.number}`);
+      dossier = {
+        chapterNumber: ch.number,
+        sources: docs.map((d): ResearchSource => ({
+          title: d.filename,
+          authors: 'Unknown',
+          year: '',
+          summary: d.text.slice(0, 400),
+          relevance: 'Provided reference document',
+          isVerified: true,
+        })),
+        synthesisNotes: responseText.slice(0, 500),
+      };
+    } else {
+      // Force isVerified: true for all local-reference sources.
+      dossier.sources = dossier.sources.map(s => ({ ...s, isVerified: true }));
+    }
+
+    const prefix = pad(ch.number);
+
+    await save(
+      join(OUTPUT_DIR, 'research', `${prefix}_research.md`),
+      formatResearchMd(dossier, ch.title),
+    );
+
+    try {
+      const docxBuf = await buildResearchDocx(dossier, syllabus.courseTitle, ch.title);
+      await save(join(OUTPUT_DIR, 'research', `${prefix}_research.docx`), docxBuf);
+    } catch (err) {
+      log(`    Ch ${prefix} Research DOCX error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    log(`    ${dossier.sources.length} sources drawn from ${docs.length} reference doc(s)`);
+    return dossier;
+  } catch (err) {
+    log(`    ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    const fallback: ResearchDossier = {
+      chapterNumber: ch.number,
+      sources: docs.map((d): ResearchSource => ({
+        title: d.filename,
+        authors: 'Unknown',
+        year: '',
+        summary: d.text.slice(0, 400),
+        relevance: 'Provided reference document',
+        isVerified: true,
+      })),
+      synthesisNotes: 'Local-references research call failed; falling back to raw document list.',
+    };
+    await save(
+      join(OUTPUT_DIR, 'research', `${pad(ch.number)}_research.md`),
+      formatResearchMd(fallback, ch.title),
+    );
+    return fallback;
+  }
+}
+
 // ─── Research for a single chapter ───────────────────────────────
 
 async function researchChapter(ch: ChapterSyllabus, syllabus: Syllabus): Promise<ResearchDossier> {
@@ -831,9 +1022,23 @@ async function main() {
   log('');
   log('═══ Stage 2: Research (3 concurrent) ═══');
 
+  let referenceDocs: ReferenceDoc[] | null = null;
+  if (values.references) {
+    log(`Loading local references from ${values.references}`);
+    referenceDocs = await loadReferences(values.references);
+    if (referenceDocs.length === 0) {
+      log('  Warning: no readable reference documents found — falling back to web-search research');
+      referenceDocs = null;
+    } else {
+      log(`  Loaded ${referenceDocs.length} reference document(s) — using local RAG (web search disabled)`);
+    }
+  }
+
   const researchTasks: Task<ResearchDossier>[] = syllabus.chapters.map(ch => ({
     label: `Research-Ch${pad(ch.number)}`,
-    fn: () => researchChapter(ch, syllabus),
+    fn: () => referenceDocs
+      ? researchChapterFromReferences(ch, syllabus, referenceDocs)
+      : researchChapter(ch, syllabus),
   }));
 
   const researchResults = await runWithConcurrency(researchTasks, 3);
